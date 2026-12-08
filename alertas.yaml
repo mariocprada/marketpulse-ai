@@ -1,0 +1,39 @@
+name: Monitor Cartera Gemini
+
+on:
+  schedule:
+    # Cada 15 min, de lunes a viernes, de 14:00 a 21:00 UTC (15:00 a 22:00 CET)
+    - cron: '*/15 14-21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar monitor de cartera
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python monitor.py
+
+      - name: Guardar estado de alertas enviadas
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add estado_alertas.json || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar estado_alertas.json" && git push)
