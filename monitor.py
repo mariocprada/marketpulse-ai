@@ -1,25 +1,27 @@
 import os
 import json
+import smtplib
+from email.message import EmailMessage
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import requests
 import yfinance as yf
 from google import genai
 
 # 1. Configuración desde Secrets de GitHub
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+EMAIL_REMITENTE = os.environ["EMAIL_REMITENTE"]      # Tu cuenta de Gmail (ej. tunombre@gmail.com)
+EMAIL_PASSWORD = os.environ["EMAIL_PASSWORD"]        # Contraseña de aplicación de 16 letras de Google
+EMAIL_DESTINO = os.environ["EMAIL_DESTINO"]          # Correo donde quieres recibir la alerta
 
 STATE_FILE = "estado_alertas.json"
 TZ_MADRID = ZoneInfo("Europe/Madrid")
 
-# 2. Tu cartera y reglas de vigilancia (puedes ampliarlo con tus acciones)
+# 2. Tu cartera y reglas de vigilancia
 CARTERA = {
     "SXR8.DE": {
         "nombre": "iShares Core S&P 500 UCITS ETF (Acc) [IE00B5BMR087]",
-        "caida_alerta_pct": -1.5,   # Avisa si cae un 1,5% o más en el día
-        "precio_objetivo": None     # Opcional: pon un número (ej. 540.0) si buscas un precio concreto
+        "caida_alerta_pct": -1.5,
+        "precio_objetivo": None
     }
 }
 
@@ -34,19 +36,20 @@ def guardar_estado(estado):
         json.dump(estado, f, indent=2)
 
 def en_ventana_optima(ahora_madrid):
-    """Comprueba si estamos entre las 16:00 y las 17:30 CET (máxima liquidez Europa + EE. UU.)."""
+    """Comprueba si estamos entre las 16:00 y las 17:30 CET."""
     minutos = ahora_madrid.hour * 60 + ahora_madrid.minute
     return (16 * 60) <= minutos <= (17 * 60 + 30)
 
-def enviar_telegram(mensaje):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": mensaje,
-        "parse_mode": "Markdown"
-    }
-    resp = requests.post(url, json=payload, timeout=15)
-    resp.raise_for_status()
+def enviar_correo(asunto, cuerpo):
+    msg = EmailMessage()
+    msg["Subject"] = asunto
+    msg["From"] = EMAIL_REMITENTE
+    msg["To"] = EMAIL_DESTINO
+    msg.set_content(cuerpo)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(EMAIL_REMITENTE, EMAIL_PASSWORD)
+        smtp.send_message(msg)
 
 def consultar_gemini(datos_mercado, ventana_optima):
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -60,7 +63,7 @@ def consultar_gemini(datos_mercado, ventana_optima):
     {json.dumps(datos_mercado, ensure_ascii=False, indent=2)}
     Contexto operativo: {nota_liquidez}
     
-    Redacta un mensaje breve, directo y accionable (máximo 5 líneas) explicando qué ha pasado y qué debería vigilar antes de ejecutar una orden en Trade Republic.
+    Redacta un análisis breve, directo y accionable (máximo 5 líneas) explicando qué ha pasado y qué debería vigilar antes de ejecutar una orden en Trade Republic. Sin formato Markdown complejo, en texto plano limpio para correo electrónico.
     """
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -90,7 +93,6 @@ def main():
         elif config["precio_objetivo"] is not None and precio_actual <= config["precio_objetivo"]:
             motivo = f"Precio objetivo alcanzado ({precio_actual:.2f} € <= {config['precio_objetivo']} €)"
 
-        # Evitar spam: solo avisar una vez al día por ticker y motivo
         clave_alerta = f"{hoy_str}_{ticker}_{motivo}"
         if motivo and not estado.get(clave_alerta):
             alertas_detectadas.append({
@@ -104,14 +106,20 @@ def main():
 
     if alertas_detectadas:
         analisis_ia = consultar_gemini(alertas_detectadas, ventana)
-        cabecera = f"🔔 *Alerta Cartera ({ahora.strftime('%H:%M')} CET)*\n"
+        asunto = f"🔔 Alerta Cartera Trade Republic ({ahora.strftime('%H:%M')} CET)"
         detalle = "\n".join(
-            f"• *{a['nombre']}*: {a['precio_actual']} € ({a['variacion_pct']}%)"
+            f"- {a['nombre']}: {a['precio_actual']} € ({a['variacion_pct']}%) -> {a['motivo']}"
             for a in alertas_detectadas
         )
-        enviar_telegram(f"{cabecera}\n{detalle}\n\n{analisis_ia}")
+        cuerpo = (
+            f"Se han cumplido las siguientes condiciones en tu cartera:\n\n"
+            f"{detalle}\n\n"
+            f"--- Análisis de Gemini ---\n"
+            f"{analisis_ia}"
+        )
+        enviar_correo(asunto, cuerpo)
         guardar_estado(estado)
-        print("Alerta enviada y estado actualizado.")
+        print("Correo de alerta enviado y estado actualizado.")
     else:
         print(f"[{ahora.strftime('%H:%M')}] Sin novedades que cumplan condiciones.")
 
