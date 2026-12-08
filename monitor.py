@@ -89,7 +89,12 @@ def main():
     estado = cargar_estado()
     alertas_detectadas = []
 
-    for ticker, config in CARTERA.items():
+    cartera = cargar_cartera()
+    if not cartera:
+        print("Seguimiento desactivado o cartera vacía.")
+        return
+
+    for ticker, config in cartera.items():
         data = yf.Ticker(ticker).history(period="2d")
         if len(data) < 2:
             continue
