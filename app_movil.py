@@ -341,17 +341,20 @@ Incluye al final este bloque JSON exacto con tickers válidos de la lista y peso
 }}
 ===FIN_CONFIG==="""
 
-    for modelo in ["gemini-2.5-pro", "gemini-2.5-flash"]:
+    # <--- AQUÍ ES DONDE TIENES QUE CAMBIARLO (sustituye desde aquí hasta el final de la función) --->
+    ultimo_error = ""
+    for modelo in ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]:
         try:
             resp = client.models.generate_content(model=modelo, contents=prompt)
             texto_limpio, config_extraida = extraer_config_cartera(resp.text.strip(), todos_activos)
             return texto_limpio, config_extraida, modelo
         except Exception as e:
-            if any(c in str(e) for c in ("503", "429", "404")):
+            ultimo_error = str(e)
+            if any(c in ultimo_error for c in ("503", "429", "404")):
                 time.sleep(1)
                 continue
             raise e
-    raise RuntimeError("Modelos temporalmente ocupados.")
+    raise RuntimeError(f"No se pudo conectar con Gemini. Detalle: {ultimo_error}")
 
 # ==============================================================================
 # INTERFAZ WEB
