@@ -9,6 +9,8 @@ import json
 import os
 import re
 import time
+import base64
+import requests
 
 # ==============================================================================
 # CONFIGURACIÓN DE PÁGINA
@@ -26,12 +28,15 @@ st.set_page_config(
 DESTINATARIO_DEFAULT = st.secrets.get("DESTINATARIO_DEFAULT", "")
 APP_PASSWORD_GMAIL = st.secrets.get("APP_PASSWORD_GMAIL", "")
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", "")
+GITHUB_REPO = st.secrets.get("GITHUB_REPO", "")
 
 UMBRAL_ALERTA_DIARIA = 10.0
 DEF_SL_INDIVIDUAL = -2.5
 DEF_SL_GLOBAL = -1.8
 DEF_MAX_SESIONES = 5
-ARCHIVO_CARTERA = "/tmp/cartera_activa.json"
+ARCHIVO_CARTERA_LOCAL = "/tmp/cartera_activa.json"
+ARCHIVO_CARTERA_REPO = "cartera_activa.json"
 
 BLOQUES_TICKERS = {
     "AAPL": "Tech & IA", "MSFT": "Tech & IA", "NVDA": "Tech & IA", "GOOGL": "Tech & IA",
@@ -91,10 +96,66 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==============================================================================
+# SINCRONIZACIÓN CON GITHUB (CARTERA_ACTIVA.JSON)
+# ==============================================================================
+def sincronizar_cartera_github(config_cartera):
+    """Guarda config_cartera en GitHub para que monitor.py la vigile 24/7."""
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return False, "Faltan GITHUB_TOKEN o GITHUB_REPO en Secrets de Streamlit."
+
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{ARCHIVO_CARTERA_REPO}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json"
+    }
+
+    try:
+        sha = None
+        resp_get = requests.get(url, headers=headers, timeout=15)
+        if resp_get.status_code == 200:
+            sha = resp_get.json()["sha"]
+
+        contenido_json = json.dumps(config_cartera, indent=2, ensure_ascii=False)
+        contenido_b64 = base64.b64encode(contenido_json.encode("utf-8")).decode("utf-8")
+
+        payload = {
+            "message": f"Sync cartera [{config_cartera.get('modo', 'MANUAL')}] desde app_movil.py",
+            "content": contenido_b64
+        }
+        if sha:
+            payload["sha"] = sha
+
+        resp_put = requests.put(url, headers=headers, json=payload, timeout=15)
+        resp_put.raise_for_status()
+        return True, "Sincronizada con GitHub Actions."
+    except Exception as e:
+        return False, f"Error sincronizando con GitHub: {e}"
+
+def leer_cartera_github():
+    """Recupera la última cartera guardada en GitHub si Streamlit se reinició."""
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return None
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{ARCHIVO_CARTERA_REPO}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json"
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code == 200:
+            contenido_b64 = resp.json()["content"]
+            texto = base64.b64decode(contenido_b64).decode("utf-8")
+            return json.loads(texto)
+    except Exception:
+        pass
+    return None
+
+# ==============================================================================
 # LÓGICA DE CARTERA, DATOS Y GEMINI
 # ==============================================================================
 def estado_cartera_por_defecto():
     return {
+        "activa": False,
         "modo": "MANUAL",
         "sl_individual": DEF_SL_INDIVIDUAL,
         "sl_global": DEF_SL_GLOBAL,
@@ -103,22 +164,30 @@ def estado_cartera_por_defecto():
     }
 
 def cargar_cartera():
-    if not os.path.exists(ARCHIVO_CARTERA):
-        return estado_cartera_por_defecto()
-    try:
-        with open(ARCHIVO_CARTERA, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                base = estado_cartera_por_defecto()
-                base["posiciones"] = data
-                return base
-            return data
-    except Exception:
-        return estado_cartera_por_defecto()
+    # 1. Intentar leer copia local rápida
+    if os.path.exists(ARCHIVO_CARTERA_LOCAL):
+        try:
+            with open(ARCHIVO_CARTERA_LOCAL, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "posiciones" in data:
+                    return data
+        except Exception:
+            pass
+
+    # 2. Si Streamlit despertó de cero, recuperar desde GitHub
+    data_gh = leer_cartera_github()
+    if isinstance(data_gh, dict) and "posiciones" in data_gh:
+        with open(ARCHIVO_CARTERA_LOCAL, "w", encoding="utf-8") as f:
+            json.dump(data_gh, f, indent=2, ensure_ascii=False)
+        return data_gh
+
+    return estado_cartera_por_defecto()
 
 def guardar_cartera(config_cartera):
-    with open(ARCHIVO_CARTERA, "w", encoding="utf-8") as f:
+    config_cartera["activa"] = len(config_cartera.get("posiciones", [])) > 0
+    with open(ARCHIVO_CARTERA_LOCAL, "w", encoding="utf-8") as f:
         json.dump(config_cartera, f, indent=2, ensure_ascii=False)
+    return sincronizar_cartera_github(config_cartera)
 
 def contar_sesiones_bursatiles(fecha_entrada_str):
     try:
@@ -230,6 +299,7 @@ def extraer_config_cartera(texto_respuesta, todos_activos):
             sl_glob = -sl_glob
 
         return texto_visible, {
+            "activa": True,
             "modo": "GEMINI AUTO",
             "sl_individual": round(sl_ind, 2),
             "sl_global": round(sl_glob, 2),
@@ -271,7 +341,7 @@ Incluye al final este bloque JSON exacto con tickers válidos de la lista y peso
 }}
 ===FIN_CONFIG==="""
 
-    for modelo in ["gemini-3.8-pro", "gemini-3.8-flash", "gemini-3.5-flash"]:
+    for modelo in ["gemini-2.5-pro", "gemini-2.5-flash"]:
         try:
             resp = client.models.generate_content(model=modelo, contents=prompt)
             texto_limpio, config_extraida = extraer_config_cartera(resp.text.strip(), todos_activos)
@@ -294,11 +364,11 @@ if "propuesta_gemini" not in st.session_state:
     st.session_state.propuesta_gemini = None
 
 st.title("📈 MarketPulse AI")
-st.caption("Ranking Top 20 · Cartera Manual / Gemini Auto · Vigilancia Stop-Loss")
+st.caption("Ranking Top 20 · Cartera Manual / Gemini Auto · Vigilancia Stop-Loss 24/7")
 
 col_top1, col_top2 = st.columns([2, 1])
 with col_top1:
-    activar_correo = st.toggle("Activar alertas Email (Stop-Loss / Sesiones / ±10%)", value=True)
+    activar_correo = st.toggle("Activar alertas Email en sesión (Stop-Loss / Sesiones / ±10%)", value=True)
 with col_top2:
     if st.button("↻ Actualizar Mercado", type="primary"):
         st.cache_data.clear()
@@ -333,7 +403,7 @@ if posiciones:
         if var_p <= sl_ind and (hoy_str, "SL_IND", tk) not in st.session_state.alertas_enviadas:
             alertas_cartera.append(((hoy_str, "SL_IND", tk), f"[SL INDIVIDUAL {sl_ind}%] {tk}: {var_p:+.2f}%"))
         if sesiones >= max_ses and (hoy_str, "SES", tk) not in st.session_state.alertas_enviadas:
-            alertas_cartera.append(((hoy_str, "SES", tk), f"[5ª SESIÓN] {tk}: {sesiones} sesiones ({var_p:+.2f}%)"))
+            alertas_cartera.append(((hoy_str, "SES", tk), f"[MÁX SESIONES] {tk}: {sesiones} sesiones ({var_p:+.2f}%)"))
 
     if suma_pesos > 0:
         rent_cartera = suma_pond / suma_pesos
@@ -401,16 +471,21 @@ with tab_gemini:
                     st.error(f"Error con Gemini: {e}")
 
     with c_act:
-        if st.button("⚡ Activar Propuesta", disabled=st.session_state.propuesta_gemini is None):
-            guardar_cartera(st.session_state.propuesta_gemini)
-            st.success("Cartera propuesta por Gemini activada.")
+        if st.button("⚡ Activar Propuesta 24/7", disabled=st.session_state.propuesta_gemini is None):
+            ok, msg = guardar_cartera(st.session_state.propuesta_gemini)
+            if ok:
+                st.success(f"Cartera Gemini activada y {msg}")
+            else:
+                st.warning(f"Activada localmente, pero: {msg}")
+            time.sleep(1)
             st.rerun()
 
     with c_can:
         if st.button("✕ Cancelar Cartera"):
             st.session_state.propuesta_gemini = None
-            guardar_cartera(estado_cartera_por_defecto())
-            st.warning("Cartera cancelada y vigilancia detenida.")
+            ok, msg = guardar_cartera(estado_cartera_por_defecto())
+            st.warning(f"Cartera cancelada. {msg}")
+            time.sleep(1)
             st.rerun()
 
     if st.session_state.informe_gemini:
@@ -439,7 +514,7 @@ with tab_cartera:
         }
     )
 
-    if st.button("💾 Guardar Cartera Manual", type="primary"):
+    if st.button("💾 Guardar Cartera Manual 24/7", type="primary"):
         nuevas = []
         for _, row in edited_df.iterrows():
             tk = str(row.get("ticker", "")).strip().upper()
@@ -453,12 +528,17 @@ with tab_cartera:
                     "peso": float(row.get("peso", 0)),
                     "fecha_entrada": str(row.get("fecha_entrada", hoy_str)).strip()
                 })
-        guardar_cartera({
+        ok, msg = guardar_cartera({
+            "activa": len(nuevas) > 0,
             "modo": "MANUAL",
             "sl_individual": -abs(in_sl_ind),
             "sl_global": -abs(in_sl_glob),
             "max_sesiones": int(in_ses),
             "posiciones": nuevas
         })
-        st.success("Cartera manual guardada.")
+        if ok:
+            st.success(f"Cartera manual guardada y {msg}")
+        else:
+            st.warning(f"Guardada localmente, pero: {msg}")
+        time.sleep(1)
         st.rerun()
