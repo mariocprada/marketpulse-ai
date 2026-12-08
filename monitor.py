@@ -2,54 +2,40 @@ import os
 import json
 import smtplib
 from email.message import EmailMessage
-from datetime import datetime
+from datetime import datetime, date
 from zoneinfo import ZoneInfo
 import yfinance as yf
 from google import genai
 
-# 1. Configuración desde Secrets de GitHub
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-EMAIL_REMITENTE = os.environ["EMAIL_REMITENTE"]      # Tu cuenta de Gmail (ej. tunombre@gmail.com)
-EMAIL_PASSWORD = os.environ["EMAIL_PASSWORD"]        # Contraseña de aplicación de 16 letras de Google
-EMAIL_DESTINO = os.environ["EMAIL_DESTINO"]          # Correo donde quieres recibir la alerta
+EMAIL_REMITENTE = os.environ["EMAIL_REMITENTE"]
+EMAIL_PASSWORD = os.environ["EMAIL_PASSWORD"]
+EMAIL_DESTINO = os.environ["EMAIL_DESTINO"]
 
+CARTERA_FILE = "cartera_activa.json"
 STATE_FILE = "estado_alertas.json"
 TZ_MADRID = ZoneInfo("Europe/Madrid")
 
-# 2. Tu cartera y reglas de vigilancia
-CARTERA_FILE = "cartera_activa.json"
-
-def cargar_cartera():
-    if os.path.exists(CARTERA_FILE):
-        with open(CARTERA_FILE, "r", encoding="utf-8") as f:
-            datos = json.load(f)
-            # Si desde Streamlit desactivas el seguimiento, no vigila nada
-            if not datos.get("activa", True):
-                return {}
-            return datos.get("activos", {})
-    # Cartera por defecto si aún no has guardado ninguna desde Streamlit
-    return {
-        "SXR8.DE": {
-            "nombre": "iShares Core S&P 500 UCITS ETF (Acc) [IE00B5BMR087]",
-            "caida_alerta_pct": -1.5,
-            "precio_objetivo": None
-        }
-    }
-
-def cargar_estado():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
+def cargar_json(ruta):
+    if os.path.exists(ruta):
+        with open(ruta, "r", encoding="utf-8") as f:
             return json.load(f)
     return {}
 
 def guardar_estado(estado):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(estado, f, indent=2)
+        json.dump(estado, f, indent=2, ensure_ascii=False)
 
-def en_ventana_optima(ahora_madrid):
-    """Comprueba si estamos entre las 16:00 y las 17:30 CET."""
-    minutos = ahora_madrid.hour * 60 + ahora_madrid.minute
-    return (16 * 60) <= minutos <= (17 * 60 + 30)
+def contar_sesiones_bursatiles(fecha_entrada_str):
+    try:
+        f_entrada = datetime.strptime(fecha_entrada_str, "%Y-%m-%d").date()
+        hoy = date.today()
+        if hoy <= f_entrada:
+            return 1
+        dias = (hoy - f_entrada).days
+        return sum(1 for i in range(dias + 1) if date.fromordinal(f_entrada.toordinal() + i).weekday() < 5)
+    except Exception:
+        return 1
 
 def enviar_correo(asunto, cuerpo):
     msg = EmailMessage()
@@ -62,82 +48,91 @@ def enviar_correo(asunto, cuerpo):
         smtp.login(EMAIL_REMITENTE, EMAIL_PASSWORD)
         smtp.send_message(msg)
 
-def consultar_gemini(datos_mercado, ventana_optima):
+def consultar_gemini(alertas_texto, modo):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    nota_liquidez = (
-        "Estamos en la ventana óptima de liquidez (16:00-17:30 CET, Europa y EE. UU. abiertos)."
-        if ventana_optima
-        else "Fuera de la ventana óptima (16:00-17:30 CET): recomendar orden limitada si decide operar."
-    )
     prompt = f"""
-    Eres mi asistente financiero personal en Trade Republic. Analiza brevemente esta alerta de mercado:
-    {json.dumps(datos_mercado, ensure_ascii=False, indent=2)}
-    Contexto operativo: {nota_liquidez}
-    
-    Redacta un análisis breve, directo y accionable (máximo 5 líneas) explicando qué ha pasado y qué debería vigilar antes de ejecutar una orden en Trade Republic. Sin formato Markdown complejo, en texto plano limpio para correo electrónico.
+    Eres mi gestor cuantitativo de MarketPulse AI (Cartera modo {modo}).
+    Se han disparado estas alertas de riesgo en mis posiciones:
+    {alertas_texto}
+
+    Redacta en español, en máximo 5 líneas y sin formato Markdown complejo, qué significa esto para la cartera y qué acción operativa recomiendas (ejecutar stop-loss, mantener o ajustar).
     """
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    return response.text.strip()
+    resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+    return resp.text.strip()
 
 def main():
     ahora = datetime.now(TZ_MADRID)
     hoy_str = ahora.strftime("%Y-%m-%d")
-    ventana = en_ventana_optima(ahora)
-    estado = cargar_estado()
-    alertas_detectadas = []
+    config = cargar_json(CARTERA_FILE)
 
-    cartera = cargar_cartera()
-    if not cartera:
-        print("Seguimiento desactivado o cartera vacía.")
+    if not config or not config.get("activa", False) or not config.get("posiciones"):
+        print(f"[{ahora.strftime('%H:%M')}] Sin cartera activa en {CARTERA_FILE}.")
         return
 
-    for ticker, config in cartera.items():
-        data = yf.Ticker(ticker).history(period="2d")
-        if len(data) < 2:
+    posiciones = config["posiciones"]
+    sl_ind = float(config.get("sl_individual", -2.5))
+    sl_glob = float(config.get("sl_global", -1.8))
+    max_ses = int(config.get("max_sesiones", 5))
+    modo = config.get("modo", "AUTO")
+
+    tickers = [p["ticker"] for p in posiciones]
+    datos = yf.download(tickers, period="5d", interval="1d", auto_adjust=True, progress=False)
+    cierres = datos["Close"]
+
+    estado = cargar_json(STATE_FILE)
+    alertas_nuevas = []
+    suma_pesos, suma_pond = 0.0, 0.0
+
+    for p in posiciones:
+        tk = p["ticker"]
+        serie = cierres[tk].dropna() if len(tickers) > 1 else cierres.dropna()
+        if serie.empty:
             continue
 
-        cierre_anterior = float(data["Close"].iloc[-2])
-        precio_actual = float(data["Close"].iloc[-1])
-        cambio_pct = ((precio_actual - cierre_anterior) / cierre_anterior) * 100
+        precio_actual = float(serie.iloc[-1])
+        precio_entrada = float(p["precio_entrada"])
+        peso = float(p["peso"])
+        var_pct = ((precio_actual - precio_entrada) / precio_entrada) * 100
+        sesiones = contar_sesiones_bursatiles(p.get("fecha_entrada", hoy_str))
 
-        motivo = None
-        if config["caida_alerta_pct"] is not None and cambio_pct <= config["caida_alerta_pct"]:
-            motivo = f"Caída diaria de {cambio_pct:.2f}% (umbral {config['caida_alerta_pct']}%)"
-        elif config["precio_objetivo"] is not None and precio_actual <= config["precio_objetivo"]:
-            motivo = f"Precio objetivo alcanzado ({precio_actual:.2f} € <= {config['precio_objetivo']} €)"
+        suma_pesos += peso
+        suma_pond += var_pct * peso
 
-        clave_alerta = f"{hoy_str}_{ticker}_{motivo}"
-        if motivo and not estado.get(clave_alerta):
-            alertas_detectadas.append({
-                "ticker": ticker,
-                "nombre": config["nombre"],
-                "precio_actual": round(precio_actual, 2),
-                "variacion_pct": round(cambio_pct, 2),
-                "motivo": motivo
-            })
-            estado[clave_alerta] = True
+        # 1. Comprobar Stop-Loss Individual
+        clave_sl = f"{hoy_str}_SL_IND_{tk}"
+        if var_pct <= sl_ind and not estado.get(clave_sl):
+            alertas_nuevas.append(f"[SL INDIVIDUAL {sl_ind}%] {tk}: {var_pct:+.2f}% (Entrada: ${precio_entrada:.2f} -> Actual: ${precio_actual:.2f})")
+            estado[clave_sl] = True
 
-    if alertas_detectadas:
-        analisis_ia = consultar_gemini(alertas_detectadas, ventana)
-        asunto = f"🔔 Alerta Cartera Trade Republic ({ahora.strftime('%H:%M')} CET)"
-        detalle = "\n".join(
-            f"- {a['nombre']}: {a['precio_actual']} € ({a['variacion_pct']}%) -> {a['motivo']}"
-            for a in alertas_detectadas
-        )
+        # 2. Comprobar Máximo de Sesiones
+        clave_ses = f"{hoy_str}_SES_{tk}"
+        if sesiones >= max_ses and not estado.get(clave_ses):
+            alertas_nuevas.append(f"[MÁX SESIONES ({sesiones}/{max_ses})] {tk}: {var_pct:+.2f}%")
+            estado[clave_ses] = True
+
+    # 3. Comprobar Stop-Loss Global de Cartera
+    if suma_pesos > 0:
+        rent_global = suma_pond / suma_pesos
+        clave_glob = f"{hoy_str}_SL_GLOB"
+        if rent_global <= sl_glob and not estado.get(clave_glob):
+            alertas_nuevas.append(f"[SL GLOBAL {sl_glob}%] Rentabilidad total cartera: {rent_global:+.2f}%")
+            estado[clave_glob] = True
+
+    if alertas_nuevas:
+        bloque_alertas = "\n".join(f"- {a}" for a in alertas_nuevas)
+        analisis_ia = consultar_gemini(bloque_alertas, modo)
+        asunto = f"🚨 MarketPulse AI ({modo}): {len(alertas_nuevas)} alerta(s) de cartera"
         cuerpo = (
-            f"Se han cumplido las siguientes condiciones en tu cartera:\n\n"
-            f"{detalle}\n\n"
+            f"Se han activado las siguientes reglas en tu cartera ({ahora.strftime('%H:%M')} CET):\n\n"
+            f"{bloque_alertas}\n\n"
             f"--- Análisis de Gemini ---\n"
             f"{analisis_ia}"
         )
         enviar_correo(asunto, cuerpo)
         guardar_estado(estado)
-        print("Correo de alerta enviado y estado actualizado.")
+        print("Correo enviado y estado guardado.")
     else:
-        print(f"[{ahora.strftime('%H:%M')}] Sin novedades que cumplan condiciones.")
+        print(f"[{ahora.strftime('%H:%M')}] Todo dentro de parámetros.")
 
 if __name__ == "__main__":
     main()
