@@ -1,0 +1,33 @@
+{
+  "activa": true,
+  "modo": "GEMINI AUTO",
+  "sl_individual": -3.0,
+  "sl_global": -1.8,
+  "max_sesiones": 5,
+  "posiciones": [
+    {
+      "ticker": "SHOP",
+      "precio_entrada": 149.6,
+      "peso": 30.0,
+      "fecha_entrada": "2026-12-08"
+    },
+    {
+      "ticker": "LLY",
+      "precio_entrada": 1430.74,
+      "peso": 30.0,
+      "fecha_entrada": "2026-12-08"
+    },
+    {
+      "ticker": "LMT",
+      "precio_entrada": 620.18,
+      "peso": 20.0,
+      "fecha_entrada": "2026-12-08"
+    },
+    {
+      "ticker": "GLD",
+      "precio_entrada": 345.33,
+      "peso": 20.0,
+      "fecha_entrada": "2026-12-08"
+    }
+  ]
+}
