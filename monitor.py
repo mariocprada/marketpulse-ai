@@ -17,13 +17,24 @@ STATE_FILE = "estado_alertas.json"
 TZ_MADRID = ZoneInfo("Europe/Madrid")
 
 # 2. Tu cartera y reglas de vigilancia
-CARTERA = {
-    "SXR8.DE": {
-        "nombre": "iShares Core S&P 500 UCITS ETF (Acc) [IE00B5BMR087]",
-        "caida_alerta_pct": -1.5,
-        "precio_objetivo": None
+CARTERA_FILE = "cartera_activa.json"
+
+def cargar_cartera():
+    if os.path.exists(CARTERA_FILE):
+        with open(CARTERA_FILE, "r", encoding="utf-8") as f:
+            datos = json.load(f)
+            # Si desde Streamlit desactivas el seguimiento, no vigila nada
+            if not datos.get("activa", True):
+                return {}
+            return datos.get("activos", {})
+    # Cartera por defecto si aún no has guardado ninguna desde Streamlit
+    return {
+        "SXR8.DE": {
+            "nombre": "iShares Core S&P 500 UCITS ETF (Acc) [IE00B5BMR087]",
+            "caida_alerta_pct": -1.5,
+            "precio_objetivo": None
+        }
     }
-}
 
 def cargar_estado():
     if os.path.exists(STATE_FILE):
